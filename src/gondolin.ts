@@ -4,9 +4,41 @@ import { access, mkdir, open, readdir, readFile, stat, writeFile } from "node:fs
 import path from "node:path";
 
 import { createHttpHooks, RealFSProvider, type SecretDefinition, VM } from "@earendil-works/gondolin";
+import { Agent as UndiciAgent, fetch as undiciFetch } from "undici";
 
 import type { ResolvedConversation } from "./core/config-types.js";
 import { ensureConversationDirs } from "./log.js";
+
+// Guest HTTP egress uses its own undici fetch + dispatcher.
+//
+// pi's CLI installs a global undici dispatcher (EnvHttpProxyAgent from its own undici 7). Gondolin's
+// default fetch (bundled undici 6) has no dispatcher of its own when `allowedHosts: ["*"]` is used, so it
+// dispatches through that global one, and the version mismatch rejects every request that has a body
+// ("invalid content-length header"); the guest sees 502 for any POST/PUT/PATCH. undici also refuses an
+// `Expect: 100-continue` header, which curl sends for bodies over 1 KB, so drop it before forwarding.
+const egressAgent = new UndiciAgent();
+
+function withoutExpectHeader(headers: unknown): unknown {
+	if (!headers) return headers;
+	if (Array.isArray(headers)) return headers.filter((h) => String(h?.[0]).toLowerCase() !== "expect");
+	if (headers instanceof Headers) {
+		const copy = new Headers(headers);
+		copy.delete("expect");
+		return copy;
+	}
+	const out: Record<string, unknown> = {};
+	for (const [k, v] of Object.entries(headers as Record<string, unknown>)) {
+		if (k.toLowerCase() !== "expect") out[k] = v;
+	}
+	return out;
+}
+
+const egressFetch = ((url: string, init: Record<string, unknown> = {}) =>
+	undiciFetch(url, {
+		...init,
+		headers: withoutExpectHeader(init.headers),
+		dispatcher: (init.dispatcher as UndiciAgent | undefined) ?? egressAgent,
+	} as never)) as never;
 
 export const GONDOLIN_WORKSPACE = "/workspace";
 export const GONDOLIN_SHARED = "/shared";
@@ -77,6 +109,7 @@ export class ConversationSandbox {
 				sessionLabel: `pi-chat ${this.conversation.conversationName}`,
 				env: secretConfig.env,
 				httpHooks: secretConfig.httpHooks,
+				fetch: egressFetch,
 				vfs: {
 					mounts: {
 						[GONDOLIN_WORKSPACE]: new RealFSProvider(this.conversation.workspaceDir),
